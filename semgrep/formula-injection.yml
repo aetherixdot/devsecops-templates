@@ -1,0 +1,43 @@
+# Custom Semgrep rules: CSV / spreadsheet formula injection (CWE-1236)
+# A cell that starts with = + - @ (or tab / CR) is run as a formula by Excel, LibreOffice and Google Sheets.
+# Every value written into a CSV or spreadsheet must be neutralised (e.g. prefixed with ').
+rules:
+  - id: csv-export-without-formula-guard
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      CSV file is built without a formula-injection guard. Values starting with = + - @ must be
+      prefixed with a single quote before they are written (see Frontend/src/utils/exportCsv.ts).
+    metadata:
+      cwe: "CWE-1236: Improper Neutralization of Formula Elements in a CSV File"
+      category: security
+      confidence: MEDIUM
+    patterns:
+      - pattern: 'new Blob($DATA, {..., type: $TYPE, ...})'
+      - metavariable-regex:
+          metavariable: $TYPE
+          regex: (?i).*text/csv.*
+      - pattern-not-inside: |
+          function $F(...) {
+            ...
+            const $ESC = (...) => {
+              ...
+              if (<... /^[=+\-@\t\r]/.test(...) ...>) { ... }
+              ...
+            };
+            ...
+          }
+
+  - id: spreadsheet-cell-without-formula-guard
+    languages: [java]
+    severity: ERROR
+    message: >-
+      A non-constant value is written into a spreadsheet cell. Neutralise values that start with
+      = + - @ (prefix with ') to prevent formula injection.
+    metadata:
+      cwe: "CWE-1236: Improper Neutralization of Formula Elements in a CSV File"
+      category: security
+      confidence: MEDIUM
+    patterns:
+      - pattern: (org.apache.poi.ss.usermodel.Cell $C).setCellValue((String $V))
+      - pattern-not: (org.apache.poi.ss.usermodel.Cell $C).setCellValue("...")

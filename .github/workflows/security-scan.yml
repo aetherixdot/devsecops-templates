@@ -1,0 +1,180 @@
+name: Security Scan (shared)
+
+# Reusable workflow: every service repo calls this file instead of keeping its own copy.
+#
+#   SonarQube, Nexus (Sonatype OSS Index), Semgrep (SQL + formula injection), Gitleaks,
+#   Aqua Trivy (code + Docker image) -> one Security Dashboard on the run's Summary page
+#
+# Caller (in the service repo, e.g. .github/workflows/security-scan.yml):
+#
+#   jobs:
+#     security:
+#       uses: aetherixdot/devsecops-templates/.github/workflows/security-scan.yml@main
+#       with:
+#         service_dir: Frontend
+#         sonar_key: chandragarments-frontend
+#         ecosystem: npm
+#       secrets: inherit
+#
+# Secrets in the CALLING repo (Settings -> Secrets and variables -> Actions):
+#   SONAR_HOST_URL, SONAR_TOKEN (or the name given in sonar_token_secret), OSSINDEX_USER, OSSINDEX_TOKEN
+#   DEVSECOPS_TOKEN  only if this devsecops-templates repo is private (GitHub token with read access to it)
+
+on:
+  workflow_call:
+    inputs:
+      service_dir:          { type: string, required: true }                 # folder of the service ('.' = whole repo)
+      sonar_key:            { type: string, required: true }                 # SonarQube project key (auto-created on first run)
+      ecosystem:            { type: string, default: npm }                   # npm or maven
+      service_name:         { type: string, default: '' }                    # shown on the dashboard (default: service_dir)
+      image_name:           { type: string, default: '' }                    # default: sonar_key
+      scan_image:           { type: boolean, default: true }                 # false when there is no Dockerfile
+      semgrep_rulesets:     { type: string, default: '--config p/typescript --config p/react --config p/sql-injection' }
+      fail_on:              { type: string, default: HIGH }                  # CRITICAL, HIGH, MEDIUM, LOW
+      sonar_token_secret:   { type: string, default: SONAR_TOKEN }           # name of the secret holding the Sonar token
+      max_duplication_percent:    { type: string, default: '3' }
+      max_security_issues:        { type: string, default: '0' }
+      max_reliability_issues:     { type: string, default: '0' }
+      max_maintainability_issues: { type: string, default: '0' }
+      tools_ref:            { type: string, default: main }
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      SERVICE_DIR: ${{ inputs.service_dir }}
+      SERVICE_NAME: ${{ inputs.service_name || inputs.service_dir }}
+      SONAR_KEY: ${{ inputs.sonar_key }}
+      SECURITY_DIR: ${{ github.workspace }}/security-reports
+      TOOLS: ${{ github.workspace }}/.devsecops
+      MAX_DUPLICATION_PERCENT: ${{ inputs.max_duplication_percent }}
+      MAX_SECURITY_ISSUES: ${{ inputs.max_security_issues }}
+      MAX_RELIABILITY_ISSUES: ${{ inputs.max_reliability_issues }}
+      MAX_MAINTAINABILITY_ISSUES: ${{ inputs.max_maintainability_issues }}
+    steps:
+      - uses: actions/checkout@v4                     # the calling service repo
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4                     # shared scripts + Semgrep rules
+        with:
+          repository: aetherixdot/devsecops-templates
+          ref: ${{ inputs.tools_ref }}
+          path: .devsecops
+          token: ${{ secrets.DEVSECOPS_TOKEN || github.token }}
+
+      - run: mkdir -p "$SECURITY_DIR"
+
+      # ---- build tools for the service ----
+      - if: inputs.ecosystem == 'npm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: inputs.ecosystem == 'npm'
+        working-directory: ${{ inputs.service_dir }}
+        run: npm ci && (npm audit --audit-level=high || true)
+      - if: inputs.ecosystem == 'maven'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - if: inputs.ecosystem == 'maven'
+        working-directory: ${{ inputs.service_dir }}
+        run: mvn -B -ntp -q -DskipTests compile
+
+      # ---- SonarQube ----
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v4
+        continue-on-error: true                      # the Security Dashboard decides pass / fail
+        env:
+          SONAR_TOKEN: ${{ secrets[inputs.sonar_token_secret] }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          projectBaseDir: ${{ inputs.service_dir }}
+          args: >
+            -Dsonar.projectKey=${{ inputs.sonar_key }}
+            -Dsonar.projectName=${{ inputs.sonar_key }}
+            -Dsonar.qualitygate.wait=true
+            ${{ inputs.ecosystem == 'maven' && '-Dsonar.java.binaries=target/classes' || '' }}
+
+      - name: SonarQube results for the dashboard
+        continue-on-error: true
+        env:
+          SONAR_TOKEN: ${{ secrets[inputs.sonar_token_secret] }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: python3 "$TOOLS/scripts/sonar_report.py"
+
+      # ---- Nexus: every pom.xml / package-lock.json in the repo ----
+      - name: Nexus scan (Sonatype OSS Index)
+        continue-on-error: true
+        env:
+          OSSINDEX_USER: ${{ secrets.OSSINDEX_USER }}
+          OSSINDEX_TOKEN: ${{ secrets.OSSINDEX_TOKEN }}
+        run: |
+          ARGS=""
+          for POM in $(find . -name pom.xml -not -path '*/node_modules/*' -not -path '*/target/*' -not -path './.devsecops/*'); do
+            DIR=$(dirname $POM); OUT=$SECURITY_DIR/maven-deps-$(echo $DIR | tr '/.' '__').txt
+            (cd $DIR && mvn -B -ntp -q dependency:list -DincludeScope=runtime -DoutputFile=$OUT) && ARGS="$ARGS --maven-deps $OUT"
+          done
+          for LOCK in $(find . -name package-lock.json -not -path '*/node_modules/*' -not -path './.devsecops/*'); do
+            ARGS="$ARGS --package-lock $LOCK"
+          done
+          echo "Nexus scan inputs:$ARGS"
+          python3 "$TOOLS/scripts/ossindex_scan.py" $ARGS --out "$SECURITY_DIR/ossindex.json"
+
+      # ---- Semgrep: SQL injection, formula (CSV) injection, other code security ----
+      - name: Semgrep (SQL injection + formula injection)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/src" -v "$TOOLS/semgrep:/rules:ro" -w /src semgrep/semgrep:latest \
+            semgrep scan --metrics=off --disable-version-check \
+              ${{ inputs.semgrep_rulesets }} --config /rules \
+              --exclude node_modules --exclude dist --exclude target --exclude .devsecops \
+              --json --output /src/.semgrep-result.json "$SERVICE_DIR" || true
+          sudo mv .semgrep-result.json "$SECURITY_DIR/semgrep.json" && sudo chown "$(id -u):$(id -g)" "$SECURITY_DIR/semgrep.json"
+
+      # ---- Gitleaks: secret leaks in the last commit ----
+      - name: Gitleaks
+        continue-on-error: true
+        run: |
+          GITLEAKS_VERSION="8.30.1"
+          wget -qO gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          sudo tar xf gitleaks.tar.gz -C /usr/local/bin gitleaks && rm gitleaks.tar.gz
+          gitleaks detect --source . --report-format json --report-path "$SECURITY_DIR/gitleaks-report.json" --exit-code 0 --log-opts="-1"
+
+      # ---- Aqua Trivy: libraries, Dockerfile / config mistakes, secrets in files ----
+      - name: Aqua Trivy - code, libraries, Dockerfile
+        continue-on-error: true
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+          trivy fs --scanners vuln,misconfig,secret \
+            --skip-dirs "$SERVICE_DIR/node_modules" --skip-dirs "$SERVICE_DIR/dist" --skip-dirs "$SERVICE_DIR/target" \
+            --format json --output "$SECURITY_DIR/trivy-fs.json" "$SERVICE_DIR"
+          trivy convert --format table --severity HIGH,CRITICAL "$SECURITY_DIR/trivy-fs.json"
+
+      # ---- Aqua Trivy: build the Docker image and scan it ----
+      - name: Aqua Trivy - Docker image
+        if: inputs.scan_image
+        continue-on-error: true
+        run: |
+          IMG=${{ inputs.image_name || inputs.sonar_key }}:ci-${{ github.run_id }}
+          docker build -q -t "$IMG" "$SERVICE_DIR"
+          trivy image --format json --output "$SECURITY_DIR/trivy-image.json" "$IMG"
+          trivy convert --format table --severity HIGH,CRITICAL "$SECURITY_DIR/trivy-image.json"
+
+      # ---- Security Dashboard: every result in one table; fails the run on findings ----
+      - name: Security Dashboard
+        if: always()
+        run: |
+          set +e
+          python3 "$TOOLS/scripts/security_dashboard.py" --dir "$SECURITY_DIR" --service "$SERVICE_NAME" \
+            --fail-on "${{ inputs.fail_on }}" --markdown "$SECURITY_DIR/security-dashboard.md"; rc=$?
+          cat "$SECURITY_DIR/security-dashboard.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Upload security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports-${{ inputs.sonar_key }}
+          path: security-reports

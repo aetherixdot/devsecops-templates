@@ -1,0 +1,167 @@
+# Shared security checks for ANY service. Lives in the devsecops-templates repo; every service pipeline calls it.
+#
+#   Nexus (Sonatype OSS Index)  library vulnerabilities of every pom.xml / package-lock.json in the repo
+#   Semgrep                     SQL injection, formula (CSV) injection, other code security
+#   Aqua Trivy                  libraries / Dockerfile / config / secrets in files, and the built Docker image
+#   Security Dashboard          one table with every result (SonarQube, OWASP and Gitleaks included when the
+#                               service pipeline writes their reports), in the log and on the build Summary tab;
+#                               fails the run on findings
+#
+# How a service pipeline uses it:
+#
+#   resources:
+#     repositories:
+#       - repository: devsecops                  # name used after the @ below
+#         type: github
+#         name: aetherixdot/devsecops-templates
+#         ref: refs/heads/main
+#         endpoint: github-aetherixdot           # Azure DevOps GitHub service connection
+#   ...
+#   steps:
+#   - template: azure/security-checks.yml@devsecops
+#     parameters:
+#       serviceName: Backend
+#       serviceDir: Backend
+#       imageName: my-service
+#       semgrepRulesets: '--config p/java --config p/sql-injection'
+#
+# Needs in variable group "shared-security-keys":
+#   OSSINDEX_USER, OSSINDEX_TOKEN   Sonatype Guide e-mail + token (Nexus)
+#   GH_PR_TOKEN                     GitHub token with read access, only if devsecops-templates is a PRIVATE repo
+# Needs on the agent: docker, python3, git (mvn for Maven services)
+
+parameters:
+  - name: serviceName          # shown on the dashboard
+    type: string
+  - name: serviceDir           # folder of the service in the repo ('.' for the whole repo)
+    type: string
+  - name: imageName            # local tag for the scanned image (removed after the scan)
+    type: string
+  - name: semgrepRulesets      # Semgrep registry rulesets; the shared custom rules are always added
+    type: string
+    default: '--config p/java --config p/sql-injection'
+  - name: failOn               # fail on this severity and above: CRITICAL, HIGH, MEDIUM, LOW
+    type: string
+    default: HIGH
+  - name: scanImage            # false for services without a Dockerfile
+    type: boolean
+    default: true
+  - name: toolsRepo            # where the shared scripts and Semgrep rules are downloaded from
+    type: string
+    default: github.com/aetherixdot/devsecops-templates
+  - name: toolsRef
+    type: string
+    default: main
+
+steps:
+# ---- S0. Download the shared scripts and Semgrep rules (same repo as this template) ----
+- script: |
+    set -e
+    TOOLS=$(Agent.TempDirectory)/devsecops
+    rm -rf $TOOLS
+    if [ -n "$GH_TOKEN" ] && [ "${GH_TOKEN#\$(}" = "$GH_TOKEN" ]; then
+      git clone -q --depth 1 -b ${{ parameters.toolsRef }} "https://x-access-token:${GH_TOKEN}@${{ parameters.toolsRepo }}.git" $TOOLS
+    else
+      git clone -q --depth 1 -b ${{ parameters.toolsRef }} "https://${{ parameters.toolsRepo }}.git" $TOOLS
+    fi
+    echo "Shared security tools: ${{ parameters.toolsRepo }}@${{ parameters.toolsRef }} ($(git -C $TOOLS rev-parse --short HEAD))"
+    echo "##vso[task.setvariable variable=DEVSECOPS]$TOOLS"
+  displayName: 'Get shared security tools'
+  env:
+    GH_TOKEN: $(GH_PR_TOKEN)
+
+# ---- S1. Nexus: library vulnerabilities of EVERY service in the repo ----
+# Finds every pom.xml and package-lock.json automatically, so a new service is scanned without changing anything.
+- script: |
+    SEC=$(Build.ArtifactStagingDirectory)/security
+    mkdir -p $SEC
+    ARGS=""
+    for POM in $(find . -name pom.xml -not -path '*/node_modules/*' -not -path '*/target/*'); do
+      DIR=$(dirname $POM); OUT=$SEC/maven-deps-$(echo $DIR | tr '/.' '__').txt
+      if (cd $DIR && mvn -B -ntp -q dependency:list -DincludeScope=runtime -DoutputFile=$OUT); then
+        ARGS="$ARGS --maven-deps $OUT"
+      else
+        echo "##vso[task.logissue type=warning]Nexus: could not list Maven dependencies of $DIR"
+      fi
+    done
+    for LOCK in $(find . -name package-lock.json -not -path '*/node_modules/*'); do
+      ARGS="$ARGS --package-lock $LOCK"
+    done
+    echo "Nexus scan inputs:$ARGS"
+    python3 $(DEVSECOPS)/scripts/ossindex_scan.py $ARGS --out $SEC/ossindex.json
+  displayName: 'Nexus scan: dependencies of all services'
+  env:
+    OSSINDEX_USER: $(OSSINDEX_USER)
+    OSSINDEX_TOKEN: $(OSSINDEX_TOKEN)
+  continueOnError: true
+
+# ---- S2. Semgrep: SQL injection, formula injection, other code security ----
+- script: |
+    SEC=$(Build.ArtifactStagingDirectory)/security
+    mkdir -p $SEC
+    sudo docker run --rm -v "$(Build.SourcesDirectory):/src" -v "$(DEVSECOPS)/semgrep:/rules:ro" -w /src semgrep/semgrep:latest \
+      semgrep scan --metrics=off --disable-version-check \
+        ${{ parameters.semgrepRulesets }} --config /rules \
+        --exclude target --exclude node_modules --exclude dist \
+        --json --output /src/.semgrep-result.json ${{ parameters.serviceDir }} || true
+    if [ -f .semgrep-result.json ]; then
+      sudo mv .semgrep-result.json $SEC/semgrep.json && sudo chown "$(id -u):$(id -g)" $SEC/semgrep.json
+      python3 -c "import json,sys; r=json.load(open(sys.argv[1])); print('Semgrep:', len(r.get('results',[])), 'findings in', len(r.get('paths',{}).get('scanned',[])), 'files')" $SEC/semgrep.json
+    else
+      echo "##vso[task.logissue type=warning]Semgrep produced no report"
+    fi
+  displayName: 'Semgrep: SQL injection + formula injection (${{ parameters.serviceName }})'
+  continueOnError: true
+
+# ---- S3. Aqua Trivy: libraries, Dockerfile / config mistakes, secrets in files ----
+- script: |
+    SEC=$(Build.ArtifactStagingDirectory)/security
+    mkdir -p $SEC
+    command -v trivy >/dev/null 2>&1 || curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+    trivy fs --scanners vuln,misconfig,secret --format json --output $SEC/trivy-fs.json \
+      --skip-dirs ${{ parameters.serviceDir }}/target --skip-dirs ${{ parameters.serviceDir }}/uploads \
+      --skip-dirs ${{ parameters.serviceDir }}/node_modules --skip-dirs ${{ parameters.serviceDir }}/dist \
+      ${{ parameters.serviceDir }}
+    trivy convert --format table --severity HIGH,CRITICAL $SEC/trivy-fs.json | tee $SEC/trivy-fs-report.txt
+  displayName: 'Aqua Trivy: code, libraries, Dockerfile (${{ parameters.serviceName }})'
+  continueOnError: true
+
+# ---- S4. Aqua Trivy: build the Docker image and scan it (before anything is deployed) ----
+- ${{ if eq(parameters.scanImage, true) }}:
+  - script: |
+      SEC=$(Build.ArtifactStagingDirectory)/security
+      IMG=${{ parameters.imageName }}:ci-$(Build.BuildId)
+      mkdir -p $SEC
+      command -v trivy >/dev/null 2>&1 || curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
+      if sudo docker build -q -t $IMG ${{ parameters.serviceDir }}; then
+        sudo trivy image --format json --output $SEC/trivy-image.json $IMG
+        sudo chown "$(id -u):$(id -g)" $SEC/trivy-image.json
+        trivy convert --format table --severity HIGH,CRITICAL $SEC/trivy-image.json | tee $SEC/trivy-image-report.txt
+      else
+        echo "##vso[task.logissue type=error]docker build failed for ${{ parameters.serviceDir }} - image not scanned"
+      fi
+      sudo docker rmi -f $IMG >/dev/null 2>&1 || true
+    displayName: 'Aqua Trivy: Docker image (${{ parameters.serviceName }})'
+    continueOnError: true
+
+# ---- S5. Security Dashboard: every result in one table; fails the run on findings ----
+- script: |
+    SEC=$(Build.ArtifactStagingDirectory)/security
+    mkdir -p $SEC
+    # reports written by other steps of the service pipeline (when it runs them)
+    cp $(Build.ArtifactStagingDirectory)/gitleaks-report.json $SEC/ 2>/dev/null || true
+    cp $(Build.ArtifactStagingDirectory)/dependency-check-report/dependency-check-report.json $SEC/ 2>/dev/null || true
+    BLOCKS="$(SONAR_GATE_BLOCKS)"; [ "${BLOCKS#\$(}" = "$BLOCKS" ] || BLOCKS=true
+    python3 $(DEVSECOPS)/scripts/security_dashboard.py --dir $SEC --service "${{ parameters.serviceName }}" \
+      --fail-on ${{ parameters.failOn }} --sonar-gate-blocks "$BLOCKS" \
+      --markdown $SEC/security-dashboard.md
+  displayName: 'Security Dashboard (${{ parameters.serviceName }})'
+  condition: succeededOrFailed()
+
+- task: PublishBuildArtifacts@1
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)/security'
+    ArtifactName: 'security-reports-${{ parameters.serviceName }}'
+  displayName: 'Publish security reports (${{ parameters.serviceName }})'
+  condition: always()
+  continueOnError: true

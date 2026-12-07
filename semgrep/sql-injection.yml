@@ -1,0 +1,45 @@
+# Custom Semgrep rules: SQL injection (CWE-89) for this Spring Boot / JPA backend.
+# They complement the Semgrep registry rulesets p/sql-injection and p/java used in the pipelines.
+rules:
+  - id: jpa-query-built-with-string-concatenation
+    languages: [java]
+    severity: ERROR
+    message: >-
+      SQL/JPQL is built by string concatenation. Use parameters (:name or ?1) instead,
+      e.g. em.createQuery("... where x = :x").setParameter("x", value).
+    metadata:
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      category: security
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: (javax.persistence.EntityManager $EM).$M($Q, ...)
+          - pattern: (jakarta.persistence.EntityManager $EM).$M($Q, ...)
+          - pattern: (org.springframework.jdbc.core.JdbcTemplate $J).$M($Q, ...)
+          - pattern: (java.sql.Statement $S).$M($Q, ...)
+          - pattern: (java.sql.Connection $C).$M($Q, ...)
+      - metavariable-regex:
+          metavariable: $M
+          regex: ^(createQuery|createNativeQuery|query|queryForList|queryForObject|queryForMap|queryForRowSet|update|execute|executeQuery|executeUpdate|prepareStatement|batchUpdate)$
+      - metavariable-pattern:
+          metavariable: $Q
+          patterns:
+            - pattern-either:
+                - pattern: '"..." + $X'
+                - pattern: '$X + "..."'
+                - pattern: String.format(...)
+                - pattern: $SB.toString()
+            # SQL text that is only split over several lines ("a" + "b") is a constant, not an injection
+            - pattern-not: '"..."'
+            - pattern-not: '"..." + "..."'
+
+  - id: spring-data-query-with-spel-concatenation
+    languages: [java]
+    severity: WARNING
+    message: >-
+      @Query uses string concatenation. Bind values with :param instead of building the query text.
+    metadata:
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command"
+      category: security
+      confidence: MEDIUM
+    pattern: '@Query(value = "..." + $X, ...)'
