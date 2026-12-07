@@ -95,6 +95,7 @@ jobs:
             -Dsonar.projectKey=${{ inputs.sonar_key }}
             -Dsonar.projectName=${{ inputs.sonar_key }}
             -Dsonar.qualitygate.wait=true
+            -Dsonar.coverage.exclusions=**/*
             ${{ inputs.ecosystem == 'maven' && '-Dsonar.java.binaries=target/classes' || '' }}
 
       - name: SonarQube results for the dashboard

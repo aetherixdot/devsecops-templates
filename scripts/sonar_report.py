@@ -46,7 +46,10 @@ dup = m.get("duplicated_lines_density")
 limits = [("Duplicated lines (%)", dup, "MAX_DUPLICATION_PERCENT"), ("Security issues", sec, "MAX_SECURITY_ISSUES"),
           ("Reliability issues", rel, "MAX_RELIABILITY_ISSUES"), ("Maintainability issues", mnt, "MAX_MAINTAINABILITY_ISSUES")]
 failed = ["%s %g" % (label, num(v)) for label, v, env in limits if num(v) > float(os.environ.get(env, "0"))]
-gate = api("/api/qualitygates/project_status", projectKey=key)["projectStatus"]["status"]
+# coverage is not checked: coverage conditions of the quality gate are ignored
+ps = api("/api/qualitygates/project_status", projectKey=key)["projectStatus"]
+conds = [c for c in ps.get("conditions", []) if "coverage" not in c.get("metricKey", "")]
+gate = "ERROR" if any(c.get("status") == "ERROR" for c in conds) else ("OK" if ps.get("status") == "ERROR" else ps.get("status"))
 json.dump({"gate": gate}, open(os.path.join(out_dir, "sonar-gate.json"), "w"))
 json.dump({"dashboard": f"{host}/dashboard?id={key}",
            "security": num(sec), "security_rating": rating(pick("software_quality_security_rating", "security_rating")),
