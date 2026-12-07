@@ -46,6 +46,24 @@ parameters:
   - name: scanImage            # false for services without a Dockerfile
     type: boolean
     default: true
+  - name: sonarKey             # SonarQube project key: the template reads its numbers for the dashboard.
+    type: string               # Leave empty when the pipeline writes sonar.json itself.
+    default: ''
+  - name: sonarHost
+    type: string
+    default: http://66.23.231.183:9000
+  - name: maxDuplicationPercent      # SonarQube limits (only used with sonarKey): the dashboard fails above these
+    type: string
+    default: '3'
+  - name: maxSecurityIssues
+    type: string
+    default: '0'
+  - name: maxReliabilityIssues
+    type: string
+    default: '0'
+  - name: maxMaintainabilityIssues
+    type: string
+    default: '0'
   - name: toolsRepo            # where the shared scripts and Semgrep rules are downloaded from
     type: string
     default: github.com/aetherixdot/devsecops-templates
@@ -69,6 +87,21 @@ steps:
   displayName: 'Get shared security tools'
   env:
     GH_TOKEN: $(GH_PR_TOKEN)
+
+# ---- S0b. SonarQube numbers + quality gate for the dashboard (when sonarKey is given) ----
+- ${{ if ne(parameters.sonarKey, '') }}:
+  - script: python3 $(DEVSECOPS)/scripts/sonar_report.py
+    displayName: 'SonarQube results for the dashboard (${{ parameters.sonarKey }})'
+    env:
+      SONAR_HOST_URL: ${{ parameters.sonarHost }}
+      SONAR_TOKEN: $(SONAR_TOKEN)
+      SONAR_KEY: ${{ parameters.sonarKey }}
+      SECURITY_DIR: $(Build.ArtifactStagingDirectory)/security
+      MAX_DUPLICATION_PERCENT: ${{ parameters.maxDuplicationPercent }}
+      MAX_SECURITY_ISSUES: ${{ parameters.maxSecurityIssues }}
+      MAX_RELIABILITY_ISSUES: ${{ parameters.maxReliabilityIssues }}
+      MAX_MAINTAINABILITY_ISSUES: ${{ parameters.maxMaintainabilityIssues }}
+    continueOnError: true
 
 # ---- S1. Nexus: library vulnerabilities of EVERY service in the repo ----
 # Finds every pom.xml and package-lock.json automatically, so a new service is scanned without changing anything.
