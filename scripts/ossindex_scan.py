@@ -147,7 +147,7 @@ def main():
             result["counts"][sev] = result["counts"].get(sev, 0) + 1
             result["findings"].append({
                 "severity": sev, "score": v.get("cvssScore"), "id": v.get("cve") or v.get("displayName") or v.get("id"),
-                "title": v.get("title", ""), "component": rep.get("coordinates", ""), "url": v.get("reference", "")})
+                "title": v.get("title", ""), "description": v.get("description", ""), "component": rep.get("coordinates", ""), "url": v.get("reference", "")})
     result["findings"].sort(key=lambda f: -(float(f["score"] or 0)))
     for f in result["findings"]:
         print(f"  [{f['severity']:<8}] {f['score']:<4} {f['id']}  {f['component']}  {f['title'][:90]}")

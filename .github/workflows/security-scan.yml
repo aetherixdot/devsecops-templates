@@ -165,11 +165,12 @@ jobs:
       # ---- Security Dashboard: every result in one table; fails the run on findings ----
       - name: Security Dashboard
         if: always()
+        env:
+          SONAR_TOKEN: ${{ secrets[inputs.sonar_token_secret] }}   # list every SonarQube issue with its link
         run: |
           set +e
-          python3 "$TOOLS/scripts/security_dashboard.py" --dir "$SECURITY_DIR" --service "$SERVICE_NAME" \
+          python3 "$TOOLS/scripts/security_dashboard.py" --dir "$SECURITY_DIR" --service "$SERVICE_NAME" --service-dir "$SERVICE_DIR" \
             --fail-on "${{ inputs.fail_on }}" --markdown "$SECURITY_DIR/security-dashboard.md"; rc=$?
-          cat "$SECURITY_DIR/security-dashboard.md" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
       - name: Upload security reports

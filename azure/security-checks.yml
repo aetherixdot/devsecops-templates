@@ -15,7 +15,7 @@
 #         type: github
 #         name: aetherixdot/devsecops-templates
 #         ref: refs/heads/main
-#         endpoint: github-aetherixdot           # Azure DevOps GitHub service connection
+#         endpoint: aetherixdot           # Azure DevOps GitHub service connection
 #   ...
 #   steps:
 #   - template: azure/security-checks.yml@devsecops
@@ -153,9 +153,11 @@ steps:
     cp $(Build.ArtifactStagingDirectory)/dependency-check-report/dependency-check-report.json $SEC/ 2>/dev/null || true
     BLOCKS="$(SONAR_GATE_BLOCKS)"; [ "${BLOCKS#\$(}" = "$BLOCKS" ] || BLOCKS=true
     python3 $(DEVSECOPS)/scripts/security_dashboard.py --dir $SEC --service "${{ parameters.serviceName }}" \
-      --fail-on ${{ parameters.failOn }} --sonar-gate-blocks "$BLOCKS" \
+      --fail-on ${{ parameters.failOn }} --sonar-gate-blocks "$BLOCKS" --service-dir "${{ parameters.serviceDir }}" \
       --markdown $SEC/security-dashboard.md
   displayName: 'Security Dashboard (${{ parameters.serviceName }})'
+  env:
+    SONAR_TOKEN: $(SONAR_TOKEN)        # lets the dashboard list every SonarQube issue with its link
   condition: succeededOrFailed()
 
 - task: PublishBuildArtifacts@1

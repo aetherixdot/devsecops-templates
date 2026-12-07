@@ -25,7 +25,7 @@ resources:
       type: github
       name: aetherixdot/devsecops-templates
       ref: refs/heads/main
-      endpoint: github-aetherixdot
+      endpoint: aetherixdot
 
 variables:
   - group: shared-security-keys      # OSSINDEX_USER, OSSINDEX_TOKEN (+ GH_PR_TOKEN if this repo is private)
