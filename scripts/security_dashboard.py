@@ -193,7 +193,12 @@ def ossindex_rows(d):
         url = f.get("url") or (f"https://guide.sonatype.com/vulnerability/{f['id']}" if str(f.get("id", "")).startswith("CVE-") else "")
         r.add(f["severity"], f"{f['id']} (CVSS {f.get('score')}) {f.get('title', '')}", name,
               "upgrade this library to a version without the CVE (see link)", f.get("description", ""), url)
-    r.note = f"{o.get('components', 0)} components checked"
+    for f in o.get("ignored", []):
+        url = f.get("url") or (f"https://guide.sonatype.com/vulnerability/{f['id']}" if str(f.get("id", "")).startswith("CVE-") else "")
+        r.add("INFO", f"IGNORED {f['id']} (CVSS {f.get('score')}) {f.get('title', '')}", f.get("component", "").replace("pkg:", ""),
+              f"accepted until {f.get('until') or '-'}: {f.get('reason', '')} ({f.get('rule', '')})", f.get("description", ""), url, count=False)
+    ign = len(o.get("ignored", []))
+    r.note = f"{o.get('components', 0)} components checked" + (f", {ign} accepted in .security/nexus-ignore.txt" if ign else "")
     return [r]
 
 

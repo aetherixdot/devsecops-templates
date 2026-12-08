@@ -11,10 +11,16 @@ Credentials (free account at https://ossindex.sonatype.org, API token on the acc
   OSSINDEX_URL    optional; default tries Sonatype Guide (https://api.guide.sonatype.com), then https://ossindex.sonatype.org
   Tokens are made at https://guide.sonatype.com -> Settings -> User Tokens (OSS Index moved to Sonatype Guide).
 
+Ignore file (optional, in the service repo): .security/nexus-ignore.txt  -  one line per accepted finding:
+  CVE-2026-12345  maven/org.example/lib@1.2.3  until=2027-03-31  # why it does not apply
+  The library part may end with @* for every version. After the until= date the finding counts again.
+  Ignored findings are still listed (log + JSON "ignored"), they only stop failing the run.
+
 Writes a JSON summary that security_dashboard.py reads. Exit code is always 0; the dashboard decides pass/fail.
 """
 import argparse
 import base64
+import datetime
 import json
 import os
 import re
@@ -63,6 +69,39 @@ def npm_purls(path):
     return sorted(purls)
 
 
+def load_ignores(path):
+    rules = []
+    if not path or not os.path.isfile(path):
+        return rules
+    for n, raw in enumerate(open(path, encoding="utf-8"), 1):
+        line, _, reason = raw.partition("#")
+        parts = line.split()
+        if not parts:
+            continue
+        if len(parts) < 2:
+            print(f"##vso[task.logissue type=warning]{path}:{n}: needs '<CVE> <library> [until=YYYY-MM-DD] # reason'")
+            continue
+        until = next((p[6:] for p in parts[2:] if p.startswith("until=")), "")
+        rules.append({"id": parts[0], "component": parts[1].removeprefix("pkg:"), "until": until,
+                      "reason": reason.strip(), "where": f"{path}:{n}"})
+    return rules
+
+
+def ignored_by(rules, finding):
+    comp = finding["component"].removeprefix("pkg:")
+    today = datetime.date.today().isoformat()
+    for r in rules:
+        if r["id"] != finding["id"]:
+            continue
+        if not (comp == r["component"] or (r["component"].endswith("@*") and comp.startswith(r["component"][:-1]))):
+            continue
+        if r["until"] and r["until"] < today:
+            print(f"##vso[task.logissue type=warning]{TOOL}: ignore for {r['id']} expired on {r['until']} ({r['where']}) - it counts again")
+            return None
+        return r
+    return None
+
+
 def query(base, auth, purls):
     url = base.rstrip("/") + "/api/v3/component-report"
     out = []
@@ -98,9 +137,10 @@ def main():
     ap.add_argument("--maven-deps", action="append", default=[], help="repeat for every Maven service")
     ap.add_argument("--package-lock", action="append", default=[], help="repeat for every npm service")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ignore-file", default=".security/nexus-ignore.txt", help="accepted findings (see top of file)")
     a = ap.parse_args()
 
-    result = {"tool": TOOL, "status": "OK", "message": "", "counts": {}, "findings": [], "components": 0}
+    result = {"tool": TOOL, "status": "OK", "message": "", "counts": {}, "findings": [], "ignored": [], "components": 0}
 
     def finish():
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -141,17 +181,25 @@ def main():
         print(f"##vso[task.logissue type=error]{TOOL}: {e}")
         return finish()
 
+    rules = load_ignores(a.ignore_file)
     for rep in reports:
         for v in rep.get("vulnerabilities") or []:
             sev = severity(v.get("cvssScore"))
+            f = {"severity": sev, "score": v.get("cvssScore"), "id": v.get("cve") or v.get("displayName") or v.get("id"),
+                 "title": v.get("title", ""), "description": v.get("description", ""), "component": rep.get("coordinates", ""), "url": v.get("reference", "")}
+            r = ignored_by(rules, f)
+            if r:
+                result["ignored"].append(dict(f, reason=r["reason"], until=r["until"], rule=r["where"]))
+                continue
             result["counts"][sev] = result["counts"].get(sev, 0) + 1
-            result["findings"].append({
-                "severity": sev, "score": v.get("cvssScore"), "id": v.get("cve") or v.get("displayName") or v.get("id"),
-                "title": v.get("title", ""), "description": v.get("description", ""), "component": rep.get("coordinates", ""), "url": v.get("reference", "")})
+            result["findings"].append(f)
     result["findings"].sort(key=lambda f: -(float(f["score"] or 0)))
     for f in result["findings"]:
         print(f"  [{f['severity']:<8}] {f['score']:<4} {f['id']}  {f['component']}  {f['title'][:90]}")
-    print(f"{TOOL}: {len(result['findings'])} vulnerabilities in {len(purls)} components")
+    for f in result["ignored"]:
+        print(f"  [IGNORED ] {f['id']}  {f['component']}  until {f['until'] or '-'}: {f['reason']}  ({f['rule']})")
+    print(f"{TOOL}: {len(result['findings'])} vulnerabilities in {len(purls)} components"
+          + (f", {len(result['ignored'])} ignored by {a.ignore_file}" if result["ignored"] else ""))
     finish()
 
 

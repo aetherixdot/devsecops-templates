@@ -53,3 +53,15 @@ jobs:
     secrets: inherit
 ```
 Repo secrets: `SONAR_HOST_URL`, `SONAR_TOKEN`, `OSSINDEX_USER`, `OSSINDEX_TOKEN` (`DEVSECOPS_TOKEN` if this repo is private).
+
+## Accepting a Nexus finding (false positive / no fix yet)
+
+Put a file `.security/nexus-ignore.txt` in the **service repo** (not here), one line per finding:
+
+```
+CVE-2026-12345  maven/org.example/lib@1.2.3  until=2027-03-31  # why it does not apply
+```
+
+- The library is written as on the dashboard; end it with `@*` for every version.
+- After the `until=` date the finding fails the run again, so it gets reviewed.
+- Ignored findings still show on the dashboard (as `IGNORED`, with the reason); they only stop failing the run.
