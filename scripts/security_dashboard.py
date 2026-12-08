@@ -333,6 +333,27 @@ def detail_markdown(r, icon, limit):
     return md
 
 
+def important_markdown(service, rows, limit):
+    """One short report for any service: the CRITICAL, HIGH and MEDIUM findings of every check together."""
+    found = sorted(((f, r.tool) for r in rows for f in r.findings if RANK[f["sev"]] <= RANK["MEDIUM"]),
+                   key=lambda item: RANK[item[0]["sev"]])
+    md = [f"## Important bugs - {service}", ""]
+    missing = [f"{r.check} ({r.tool})" for r in rows if r.status in ("NOT RUN", "NOT CONFIGURED", "ERROR")]
+    if missing:       # an empty list must not look clean when a check did not run
+        md += [f"**Incomplete: no result from {', '.join(missing)}.**", ""]
+    if not found:
+        md.append("No critical, high or medium findings from the checks that ran.")
+        return md
+    md += [", ".join(f"{s.title()} **{sum(f['sev'] == s for f, _ in found)}**" for s in ORDER[:3]), "",
+           "| # | Severity | Tool | Problem | Where | How to fix | Link |", "|---:|---|---|---|---|---|---|"]
+    for n, (f, tool) in enumerate(found[:limit], 1):
+        link = f"[open]({f['url']})" if f["url"] else ""
+        md.append(f"| {n} | `{f['sev']}` | {tool} | {md_cell(f['title'])} | {md_cell(f['where'])} | {md_cell(f['fix'])} | {link} |")
+    if len(found) > limit:
+        md += ["", f"... and {len(found) - limit} more: see the report for each check."]
+    return md
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
@@ -424,7 +445,10 @@ def main():
                    "and as files in the report artifact (`details/*.md`)."]
         with open(a.markdown, "w", encoding="utf-8") as f:
             f.write("\n".join(md) + "\n")
-        detail_files = []
+        important = os.path.join(det_dir, "00-important-bugs.md")
+        with open(important, "w", encoding="utf-8") as f:
+            f.write("\n".join(important_markdown(a.service, rows, a.max_md)) + "\n")
+        detail_files = [important]
         for n, r in enumerate(rows, 1):
             path = os.path.join(det_dir, f"{n:02d}-{r.slug}.md")
             with open(path, "w", encoding="utf-8") as f:

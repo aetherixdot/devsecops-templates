@@ -11,6 +11,11 @@ Shared security checks for every service. Service repos call these files; nothin
 | Code, libraries, Dockerfile, Docker image | Aqua Trivy |
 | One result table (log + Summary tab), pass / fail | `scripts/security_dashboard.py` |
 
+## Important bugs report
+Every service also gets `details/00-important-bugs.md`: the Critical, High and Medium findings of all checks in one
+table. It is on the run page (GitHub: Summary, Azure: Extensions tab) and in the report artifact. Nothing to add
+in the service repos.
+
 ## Files
 - `azure/security-checks.yml`: Azure Pipelines step template
 - `.github/workflows/security-scan.yml`: GitHub Actions reusable workflow
